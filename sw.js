@@ -1,4 +1,4 @@
-const CACHE = 'fishlog-v4';
+const CACHE = 'fishlog-v5';
 const ASSETS = [
   './', './index.html', './manifest.json', './logo.png',
   './walleyeemoj.png', './smallmouthemoj.png', './largemouthemoji,.png',

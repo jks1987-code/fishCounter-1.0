@@ -315,6 +315,35 @@
     main::-webkit-scrollbar-thumb,
     #edit-overlay .sheet-box::-webkit-scrollbar-thumb,
     #species-overlay .sheet-box::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+
+    /* ── Map tab ── */
+    main.map-mode { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+    #map-container { flex: 1; min-height: 200px; }
+    .leaflet-container { font-family: inherit; }
+    .map-banner {
+      background: var(--surface); border-bottom: 1px solid var(--border);
+      padding: 7px 14px; font-size: .78rem; color: var(--muted); flex-shrink: 0;
+    }
+    .map-empty { text-align: center; padding: 48px 20px; color: var(--muted); }
+
+    /* ── Map location picker overlay ── */
+    #map-picker-overlay {
+      display: none; position: fixed; inset: 0; z-index: 600; flex-direction: column;
+    }
+    #map-picker-overlay.open { display: flex; }
+    #map-picker-map { flex: 1; width: 100%; }
+    .map-picker-bar {
+      background: var(--blue-dark); color: #fff; flex-shrink: 0;
+      padding: 12px 16px; padding-bottom: calc(12px + var(--safe-b));
+      display: flex; align-items: center; gap: 10px;
+    }
+    .map-picker-bar button {
+      border: none; padding: 8px 14px; border-radius: 8px;
+      font-size: .85rem; font-weight: 600; cursor: pointer; flex-shrink: 0;
+    }
+    .map-picker-cancel  { background: rgba(255,255,255,.18); color: #fff; }
+    .map-picker-confirm { background: var(--green); color: #fff; transition: opacity .15s; }
+    .map-picker-confirm:disabled { opacity: .4; cursor: default; }
   </style>
 </head>
 <body>
@@ -335,6 +364,9 @@
     </button>
     <button id="nav-stats" onclick="showTab('stats')">
       <span class="icon">📊</span>Stats
+    </button>
+    <button id="nav-map" onclick="showTab('map')">
+      <span class="icon">🗺️</span>Map
     </button>
   </nav>
 </div>
@@ -390,6 +422,16 @@
 <div id="photo-viewer">
   <button id="photo-viewer-close" onclick="closePhotoViewer()">✕</button>
   <img id="photo-viewer-img" src="" alt="catch photo" />
+</div>
+
+<!-- Map location picker overlay -->
+<div id="map-picker-overlay">
+  <div id="map-picker-map"></div>
+  <div class="map-picker-bar">
+    <span style="flex:1;font-size:.88rem" id="map-picker-hint">Tap the map to place a pin</span>
+    <button class="map-picker-cancel" onclick="cancelLocationPick()">Cancel</button>
+    <button class="map-picker-confirm" id="map-picker-confirm" onclick="confirmLocationPick()" disabled>Set Location</button>
+  </div>
 </div>
 
 <script>
@@ -570,13 +612,21 @@ document.getElementById('photo-viewer').addEventListener('click', function(e) {
 
 // ─── Routing ──────────────────────────────────────────────────────────────────
 function showTab(tab) {
+  if (tab !== 'map' && mapInstance) { mapInstance.remove(); mapInstance = null; }
   currentTab = tab;
   document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
   document.getElementById('nav-' + tab).classList.add('active');
   const main = document.getElementById('main');
-  if (tab === 'log')     main.innerHTML = renderLogTab();
-  if (tab === 'history') main.innerHTML = renderHistory();
-  if (tab === 'stats')   main.innerHTML = renderStats();
+  if (tab === 'map') {
+    main.className = 'map-mode';
+    main.innerHTML = renderMapTab();
+    requestAnimationFrame(() => initMainMap());
+  } else {
+    main.className = '';
+    if (tab === 'log')     main.innerHTML = renderLogTab();
+    if (tab === 'history') main.innerHTML = renderHistory();
+    if (tab === 'stats')   main.innerHTML = renderStats();
+  }
 }
 
 // ─── Species Picker ───────────────────────────────────────────────────────────
@@ -865,14 +915,9 @@ function openEdit(id) {
         <input id="e-datetime" type="datetime-local" value="${localISO}" />
       </div>
 
-      ${c.gps ? `<div class="full">
-        <label>GPS Waypoint</label>
-        <div style="font-size:.85rem;color:var(--muted);padding:8px 0">
-          📍 ${c.gps.lat.toFixed(6)}, ${c.gps.lng.toFixed(6)}
-          ${c.gps.acc ? `<span style="margin-left:6px">±${c.gps.acc}m</span>` : ''}
-          &nbsp;·&nbsp; <a href="https://maps.apple.com/?ll=${c.gps.lat},${c.gps.lng}&q=Catch" target="_blank" style="color:var(--blue)">Open in Maps</a>
-        </div>
-      </div>` : ''}
+      <div class="full" id="edit-gps-section">
+        ${renderEditGPSBlock(c)}
+      </div>
 
       <div class="full">
         <label>Notes</label>
@@ -946,6 +991,7 @@ function saveEdit() {
   editingId = null;
   showToast('Catch updated!');
   if (currentTab === 'history') showTab('history');
+  if (currentTab === 'map')     showTab('map');
   if (currentTab === 'log') {
     const wrap = document.getElementById('log-recent-wrap');
     if (wrap) wrap.innerHTML = catches.length ? renderRecentCatches() : renderLogEmpty();
@@ -1041,6 +1087,7 @@ function doDelete() {
   closeDeleteOverlay();
   showToast('Catch deleted.');
   if (currentTab === 'history') showTab('history');
+  if (currentTab === 'map')     showTab('map');
   if (currentTab === 'log') {
     const wrap = document.getElementById('log-recent-wrap');
     if (wrap) wrap.innerHTML = catches.length ? renderRecentCatches() : renderLogEmpty();
@@ -1223,6 +1270,196 @@ function showToast(msg) {
   el.classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+}
+
+// ─── Map Tab ──────────────────────────────────────────────────────────────────
+let mapInstance = null;
+let _leafletPromise = null;
+
+function loadLeaflet() {
+  if (window.L) return Promise.resolve();
+  if (!_leafletPromise) {
+    _leafletPromise = new Promise((res, rej) => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css';
+      document.head.appendChild(link);
+      const s = document.createElement('script');
+      s.src = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js';
+      s.onload = res;
+      s.onerror = () => { _leafletPromise = null; rej(new Error('Failed')); };
+      document.head.appendChild(s);
+    });
+  }
+  return _leafletPromise;
+}
+
+function renderMapTab() {
+  const withGPS = catches.filter(c => c.gps);
+  const noGPS   = catches.length - withGPS.length;
+  const banner  = noGPS > 0
+    ? `<div class="map-banner">${noGPS} catch${noGPS > 1 ? 'es' : ''} without GPS hidden — tap Edit on a catch to add a pin</div>`
+    : '';
+  return `${banner}<div id="map-container"></div>`;
+}
+
+function markerColor(species) {
+  const m = {
+    'Walleye':'#c8900a', 'Largemouth Bass':'#1e7a35', 'Smallmouth Bass':'#2d8a45',
+    'Pike':'#3a9a50', 'Muskie':'#1a7a2e', 'Crappie':'#8a52b2',
+    'Bluegill':'#2563a8', 'Perch':'#d4820a', 'Salmon':'#e05a30', 'Trout':'#c04070'
+  };
+  return m[species] || '#2563a8';
+}
+
+function initMainMap() {
+  const container = document.getElementById('map-container');
+  if (!container) return;
+
+  loadLeaflet().then(() => {
+    if (mapInstance) { mapInstance.remove(); mapInstance = null; }
+    const withGPS = catches.filter(c => c.gps);
+
+    mapInstance = L.map(container);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      maxZoom: 19
+    }).addTo(mapInstance);
+
+    if (withGPS.length === 0) {
+      mapInstance.setView([44.5, -88.0], 7);
+      const info = L.control();
+      info.onAdd = () => {
+        const d = L.DomUtil.create('div');
+        d.style.cssText = 'background:#fff;padding:10px 14px;border-radius:8px;font-size:.85rem;color:#5c7a8a;box-shadow:0 2px 8px rgba(0,0,0,.12)';
+        d.textContent = 'No GPS catches yet. Use Quick Catch outdoors for automatic GPS.';
+        return d;
+      };
+      info.addTo(mapInstance);
+    } else {
+      withGPS.forEach(c => {
+        const mk = L.circleMarker([c.gps.lat, c.gps.lng], {
+          radius: 9, fillColor: markerColor(c.species),
+          color: '#fff', weight: 2, opacity: 1, fillOpacity: 0.9
+        }).addTo(mapInstance);
+
+        const dStr = new Date(c.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+        const imgTag = c.species && FISH_IMAGES[c.species]
+          ? `<img src="${FISH_IMAGES[c.species]}" style="width:28px;height:20px;object-fit:contain;vertical-align:middle;margin-right:4px">`
+          : '';
+        const details = [
+          c.length ? formatLength(c.length) : null,
+          c.weight ? formatWeight(c.weight) : null,
+          c.location ? esc(c.location) : null
+        ].filter(Boolean).join(' · ');
+
+        mk.bindPopup(`<div style="min-width:150px;font-family:-apple-system,sans-serif">
+          <div style="font-weight:700;font-size:.95rem;margin-bottom:2px">${imgTag}${esc(c.species || 'Unknown')}</div>
+          <div style="font-size:.78rem;color:#5c7a8a;margin-bottom:4px">${dStr}</div>
+          ${details ? `<div style="font-size:.8rem;margin-bottom:8px">${details}</div>` : ''}
+          <button onclick="openEdit('${c.id}')" style="font-size:.8rem;padding:5px 12px;background:#2563a8;color:#fff;border:none;border-radius:6px;cursor:pointer;width:100%">✏️ Edit Catch</button>
+        </div>`, { maxWidth: 220 });
+      });
+
+      if (withGPS.length === 1) {
+        mapInstance.setView([withGPS[0].gps.lat, withGPS[0].gps.lng], 13);
+      } else {
+        mapInstance.fitBounds(withGPS.map(c => [c.gps.lat, c.gps.lng]), { padding: [30, 30] });
+      }
+    }
+  }).catch(() => {
+    const c = document.getElementById('map-container');
+    if (c) c.innerHTML = '<div class="map-empty"><div style="font-size:2rem">🗺️</div><p style="margin-top:12px">Map unavailable — check your internet connection.</p></div>';
+  });
+}
+
+// ─── Edit GPS Block ───────────────────────────────────────────────────────────
+function renderEditGPSBlock(c) {
+  const hasGPS = c && c.gps;
+  return `<label>GPS Waypoint</label>
+    ${hasGPS
+      ? `<div style="font-size:.85rem;color:var(--muted);padding:8px 0 6px">
+          📍 ${c.gps.lat.toFixed(6)}, ${c.gps.lng.toFixed(6)}
+          ${c.gps.acc ? `<span style="margin-left:6px">±${c.gps.acc}m</span>` : ''}
+          &nbsp;·&nbsp; <a href="https://maps.apple.com/?ll=${c.gps.lat},${c.gps.lng}&q=Catch" target="_blank" style="color:var(--blue)">Open in Maps</a>
+        </div>`
+      : `<div style="font-size:.85rem;color:var(--muted);padding:8px 0 6px">No GPS recorded</div>`
+    }
+    <button type="button" class="btn btn-ghost btn-sm" onclick="openLocationPicker('${c.id}')">
+      📍 ${hasGPS ? 'Move pin on map' : 'Set location on map'}
+    </button>`;
+}
+
+// ─── Location Picker ──────────────────────────────────────────────────────────
+let pickerMap     = null;
+let pickerMarker  = null;
+let pickerCatchId = null;
+let pickerLatLng  = null;
+
+function openLocationPicker(catchId) {
+  pickerCatchId = catchId;
+  pickerLatLng  = null;
+  document.getElementById('map-picker-overlay').classList.add('open');
+  const confirmBtn = document.getElementById('map-picker-confirm');
+  confirmBtn.disabled = true;
+  document.getElementById('map-picker-hint').textContent = 'Tap the map to place a pin';
+
+  loadLeaflet().then(() => {
+    if (pickerMap) { pickerMap.remove(); pickerMap = null; pickerMarker = null; }
+
+    const c = catches.find(x => x.id === catchId);
+    let center = [44.5, -88.0]; let zoom = 7;
+    if (c && c.gps)       { center = [c.gps.lat, c.gps.lng]; zoom = 14; }
+    else if (mapInstance) { const mc = mapInstance.getCenter(); center = [mc.lat, mc.lng]; zoom = mapInstance.getZoom(); }
+
+    pickerMap = L.map('map-picker-map').setView(center, zoom);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      maxZoom: 19
+    }).addTo(pickerMap);
+
+    if (c && c.gps) {
+      pickerLatLng = { lat: c.gps.lat, lng: c.gps.lng };
+      pickerMarker = L.marker([c.gps.lat, c.gps.lng], { draggable: true }).addTo(pickerMap);
+      pickerMarker.on('dragend', e => { pickerLatLng = e.target.getLatLng(); });
+      confirmBtn.disabled = false;
+      document.getElementById('map-picker-hint').textContent = 'Drag the pin or tap to move it';
+    }
+
+    pickerMap.on('click', e => {
+      pickerLatLng = e.latlng;
+      if (pickerMarker) {
+        pickerMarker.setLatLng(e.latlng);
+      } else {
+        pickerMarker = L.marker(e.latlng, { draggable: true }).addTo(pickerMap);
+        pickerMarker.on('dragend', ev => { pickerLatLng = ev.target.getLatLng(); });
+      }
+      confirmBtn.disabled = false;
+      document.getElementById('map-picker-hint').textContent = 'Drag the pin to adjust';
+    });
+  });
+}
+
+function confirmLocationPick() {
+  if (!pickerLatLng || !pickerCatchId) return;
+  const catchId = pickerCatchId;
+  const idx = catches.findIndex(x => x.id === catchId);
+  if (idx !== -1) {
+    catches[idx] = { ...catches[idx], gps: { lat: pickerLatLng.lat, lng: pickerLatLng.lng, acc: null } };
+    save(catches);
+  }
+  cancelLocationPick();
+  showToast('Location saved!');
+  if (idx !== -1) {
+    const gpsSection = document.getElementById('edit-gps-section');
+    if (gpsSection) gpsSection.innerHTML = renderEditGPSBlock(catches[idx]);
+  }
+}
+
+function cancelLocationPick() {
+  if (pickerMap) { pickerMap.remove(); pickerMap = null; pickerMarker = null; }
+  pickerLatLng = null; pickerCatchId = null;
+  document.getElementById('map-picker-overlay').classList.remove('open');
 }
 
 // ─── Service Worker ───────────────────────────────────────────────────────────
